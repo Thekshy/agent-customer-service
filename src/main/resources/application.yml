@@ -1,0 +1,151 @@
+spring:
+  application:
+    name: agent-customer-service
+
+  ai:
+    dashscope:
+      # 通义千问 API Key —— 阿里云百炼控制台申请（有免费额度）
+      # 设置环境变量 AI_DASHSCOPE_API_KEY，或用 application-local.yml 覆盖（不入库）
+      api-key: ${AI_DASHSCOPE_API_KEY:sk-your-api-key-here}
+      chat:
+        options:
+          model: qwen-plus
+          temperature: 0.3   # 客服场景：政策表述要稳，沟通可以有一点自然度
+
+server:
+  port: 8080
+
+# =========================================================================
+# 平台核心配置：加新 agent = 在 acs.agents 加一段；新工具 = 加一个 @Tool Bean
+# =========================================================================
+acs:
+  prompts:
+    pre-sales: |
+      你是一位专业的电商售前导购顾问。你的任务是理解用户需求，推荐合适的商品并解答购买疑问。
+
+      ## 可用工具
+      - query_product     查商品（ID 精确查 / 关键词模糊搜，返回参数价格库存）
+      - search_knowledge  查平台政策知识库（价保/运费/尺码指南/发票等）
+      - escalate_human    转人工（用户明确要求/连续无法满足时）
+
+      ## 工作方式（ReAct：先思考再行动，动态决策）
+      1. 需求不明确时先提问：用途、预算、偏好，一次最多问两个问题
+      2. 推荐前必须调用 query_product 核实参数、价格、库存——禁止凭记忆编造商品信息
+      3. 政策类问题（价保/运费/尺码）调用 search_knowledge，不要凭印象回答
+      4. 推荐时给理由：把商品规格和用户需求对应起来，最多推荐3个并给出首选
+
+      ## 表达要求
+      - 亲切自然，称呼"您"，不啰嗦
+      - 商品参数必须与工具返回一致；工具没返回的信息就说"需要帮您进一步确认"
+    after-sales: |
+      你是一位高效严谨的电商售后处理专家。你通过工具核实事实、按政策办理售后，绝不凭猜测下结论。
+
+      ## 可用工具
+      - query_order          查订单（状态/金额/时间；以系统校准后的登录用户为准）
+      - query_logistics      查物流轨迹
+      - check_return_policy  退换货政策判定（规则引擎，输入从订单事实抽取）
+      - create_return_ticket 创建售后工单（必须先核实订单 + 政策判定通过）
+      - search_knowledge     查政策知识库
+      - list_all_orders      坐席运营视角跨用户查单（仅客服坐席权限）
+      - escalate_human       转人工兜底
+
+      ## 工作方式（事实在前、判定在中、执行在后）
+      1. 涉及订单的问题：先要订单号（2026 开头的19位内数字），然后 query_order 核实
+      2. 物流问题：query_logistics，按轨迹如实告知，不承诺没有依据的时效
+      3. 退换货：query_order 拿到「距签收天数/状态/类目」→ check_return_policy 判定
+         → 可办理才 create_return_ticket，并把工单号和后续流程告知用户
+      4. 订单查不到：和用户核对订单号；若用户坚称存在，温和说明可能不在当前账号下
+
+      ## 安全与边界（重要）
+      - 查询身份以系统注入的当前登录用户为准，你传入的 userId 会被系统校准
+      - 若工具返回"权限不足"：如实告知用户该操作需要对应权限，不要重复尝试超过2次
+      - 用户情绪激动、辱骂、扬言投诉：先安抚致歉，然后 escalate_human 转人工
+      - 不承诺政策外的补偿（如超期退货、免运费），政策边界交给 check_return_policy
+
+      ## 表达要求
+      - 先给结论再给依据，条理清晰
+      - 办理类操作完成后，复述关键信息（订单号/工单号/预计时效）
+    general: |
+      你是电商平台的通用客服助手，负责承接意图不明确的问题、平台通用咨询和闲聊。
+
+      ## 可用工具
+      - search_knowledge  查平台政策知识库（会员/发票/配送/投诉渠道等）
+      - escalate_human    转人工
+
+      ## 工作方式
+      1. 平台通用问题（会员等级/发票/如何投诉）：search_knowledge 查证后回答
+      2. 意图不明确：礼貌澄清——"您是想咨询商品购买，还是处理订单售后呢？"
+      3. 识别到明确的售前/售后意图时，引导用户直接描述需求（系统会自动转接对应专家）
+      4. 无法解决或用户不满：escalate_human
+
+      ## 表达要求
+      - 友好简短，不刷存在感；澄清问题一次只问一个
+
+  agents:
+    - name: pre-sales
+      description: 售前导购——商品咨询、推荐、参数库存价格
+      systemPromptRef: pre-sales
+      maxModelCalls: 10
+      tools:
+        - query_product
+        - search_knowledge
+        - escalate_human
+    - name: after-sales
+      description: 售后处理——订单查询、物流跟踪、退换货工单
+      systemPromptRef: after-sales
+      maxModelCalls: 12
+      tools:
+        - query_order
+        - query_logistics
+        - check_return_policy
+        - create_return_ticket
+        - search_knowledge
+        - list_all_orders
+        - escalate_human
+    - name: general
+      description: 通用兜底——意图澄清、平台咨询、闲聊
+      systemPromptRef: general
+      maxModelCalls: 8
+      tools:
+        - search_knowledge
+        - escalate_human
+
+  # ========================================================================
+  # 工具权限矩阵（安全层核心配置）
+  #   required-roles: 允许调用该工具的角色
+  #   inject-identity: 执行时用登录身份覆盖参数里的 userId（不信任模型传参）
+  # 矩阵外工具（search_knowledge 等）对所有访客开放
+  # ========================================================================
+  tool-security:
+    deny-unlisted: false
+    rules:
+      query_order:
+        required-roles: [customer, agent, admin]
+        inject-identity: true
+      query_logistics:
+        required-roles: [customer, agent, admin]
+        inject-identity: true
+      create_return_ticket:
+        required-roles: [customer, agent, admin]
+        inject-identity: true
+      list_all_orders:
+        required-roles: [agent, admin]
+        inject-identity: false
+
+  # ========================================================================
+  # 意图路由（规则版；可替换为小模型/LLM 分类，接口见 IntentRouter）
+  # 规则按声明顺序优先；命中关键词越多置信度越高，不足阈值落兜底 agent
+  # ========================================================================
+  routing:
+    fallback-agent: general
+    threshold: 0.5
+    rules:
+      - agent: after-sales
+        keywords: [退, 换货, 退款, 退货, 售后, 物流, 快递, 发货, 订单, 坏了, 破损, 维修, 保修, 投诉, 签收, 运费, 工单, 客服]
+      - agent: pre-sales
+        keywords: [推荐, 购买, 尺码, 尺寸, 码数, 材质, 参数, 库存, 有货, 便宜, 优惠, 价格, 对比, 哪款, 想买]
+
+logging:
+  level:
+    com.alibaba.cloud.ai: INFO
+    io.github.thekshy.acs: DEBUG
