@@ -1,0 +1,12 @@
+services:
+  acs:
+    build: .
+    ports:
+      - "8080:8080"
+    environment:
+      - AI_DASHSCOPE_API_KEY=${AI_DASHSCOPE_API_KEY:?请在环境变量或 .env 文件中设置 AI_DASHSCOPE_API_KEY}
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:8080/api/agents"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
